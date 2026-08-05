@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sky Sprint — Endless Runner</title>
+<style>
+  :root{
+    --bg:#7ec8ff;
+    --ground:#4b3b2b;
+    --accent:#ffd166;
+    --ui-bg: rgba(0,0,0,0.5);
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+  }
+  html,body{height:100%;margin:0;background:var(--bg);font-family:var(--font)}
+  #gameWrap{display:flex;align-items:center;justify-content:center;height:100%;width:100%;flex-direction:column}
+  canvas{background:linear-gradient(#87ceeb, #7ec8ff 60%, #bfe9ff);border-radius:8px;box-shadow:0 8px 20px rgba(0,0,0,0.25)}
+  .ui{
+    margin-top:12px;color:#fff; display:flex; gap:10px; align-items:center;
+    user-select:none; font-weight:600;
+  }
+  .btn{
+    background:var(--ui-bg); padding:8px 12px;border-radius:6px;color:#fff;border:1px solid rgba(255,255,255,0.08);
+    cursor:pointer;
+  }
+  .hint{font-size:13px;opacity:0.9}
+  @media (max-width:700px){
+    canvas{width:92vw;height:52vw}
+  }
+</style>
+</head>
+<body>
+<div id="gameWrap" role="application" aria-label="Endless runner game">
+  <canvas id="c" width="900" height="450" role="img" aria-label="Game canvas"></canvas>
+  <div class="ui" id="ui">
+    <div class="score">Score: <span id="score">0</span></div>
+    <div class="best">Best: <span id="best">0</span></div>
+    <button class="btn" id="pauseBtn">Pause</button>
+    <div class="hint">Controls: Space / Click / Tap to jump • Down to duck</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // Canvas and context
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  // UI elements
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const pauseBtn = document.getElementById('pauseBtn');
+
+  // Resize helper to keep crispness
+  function resizeToDisplay() {
+    const ratio = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 900;
+    const h = canvas.clientHeight || 450;
+    canvas.width = Math.floor(w * ratio);
+    canvas.height = Math.floor(h * ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+  }
+  // set initial size
+  canvas.style.width = '900px';
+  canvas.style.height = '450px';
+  resizeToDisplay();
+  window.addEventListener('resize', resizeToDisplay);
+
+  // Game state
+  let lastTime = 0;
+  let running = false;
+  let paused = false;
+  let speed = 320; // px / sec world speed
+  let speedMultiplier = 1;
+  let spawnTimer = 0;
+  let spawnInterval = 1.0; // seconds
+  let obstaclePool = [];
+  let obstacles = [];
+  let clouds = [];
+  let coins = [];
+  let particles = [];
+  let score = 0;
+  let best = parseInt(localStorage.getItem('skySprintBest') || '0', 10);
+  bestEl.textContent = best;
+  const groundYRatio = 0.78; // where ground baseline sits as fraction of canvas height
+
+  // Player
+  const player = {
+    x: 110,
+    y: 0,
+    w: 48,
+    h: 64,
+    vy: 0,
+    grounded: false,
+    jumpPower: 560,
+    gravity: 2200,
+    ducking: false,
+    alive: true
+  };
+
+  // Utility
+  function rand(min, max){ return Math.random()*(max-min)+min; }
+
+  // Entity factories
+  function spawnObstacle() {
+    // choose type: small, tall, flying
+    const t = Math.random();
+    let ob = {
+      x: canvas.width + 80,
+      w: 44,
+      h: 44,
+      y: 0,
+      color: '#7f5539',
+      passed: false
+    };
+    if (t < 0.55){
+      // ground low block
+      ob.h = Math.floor(rand(34, 60));
+      ob.y = groundY() - ob.h;
+    } else if (t < 0.85) {
+      // tall block
+      ob.h = Math.floor(rand(60, 110));
+      ob.y = groundY() - ob.h;
+    } else {
+      // flying enemy
+      ob.h = ob.w = Math.floor(rand(28,40));
+      ob.y = groundY() - ob.h - Math.floor(rand(70,160));
+      ob.color = '#4a90e2';
+    }
+    obstacles.push(ob);
+  }
+
+  function spawnCoin() {
+    const c = {
+      x: canvas.width + 80,
+      r: 10,
+      y: groundY() - Math.floor(rand(80, 180)),
+      collected: false
+    };
+    coins.push(c);
+  }
+
+  function spawnCloud() {
+    clouds.push({
+      x: canvas.width + 40,
+      y: rand(20, canvasHeight()*0.45),
+      w: rand(80, 220),
+      h: rand(30, 70),
+      speed: rand(20,60)
+    });
+  }
+
+  function spawnParticles(x,y,count=10, color='#ffde7a') {
+    for(let i=0;i<count;i++){
+      particles.push({
+        x, y,
+        vx: rand(-200,200),
+        vy: rand(-480,-80),
+        life: rand(0.5,1.1),
+        age:0,
+        color
+      });
+    }
+  }
+
+  // Layout helpers
+  function canvasWidth(){ return canvas.clientWidth || 900; }
+  function canvasHeight(){ return canvas.clientHeight || 450; }
+  function groundY(){ return canvasHeight() * groundYRatio; }
+
+  // Input
+  const keys = {};
+  window.addEventListener('keydown', (e)=>{
+    if(e.repeat) return;
+    keys[e.code] = true;
+    if (e.code === 'Space' || e.code === 'ArrowUp') {
+      jump();
+      e.preventDefault();
+    } else if (e.code === 'ArrowDown'){
+      player.ducking = true;
+    } else if (e.code === 'KeyP') togglePause();
+  });
+  window.addEventListener('keyup', (e)=>{
+    keys[e.code] = false;
+    if (e.code === 'ArrowDown') player.ducking = false;
+  });
+  // Touch / click
+  canvas.addEventListener('mousedown', (e)=>{ jump(); });
+  canvas.addEventListener('touchstart', (e)=>{ e.preventDefault(); jump(); }, {passive:false});
+
+  pauseBtn.addEventListener('click', togglePause);
+
+  function togglePause(){
+    paused = !paused;
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    if(!paused && running) {
+      // restart loop with fresh timestamp
+      lastTime = performance.now();
+      requestAnimationFrame(loop);
+    }
+  }
+
+  // Game actions
+  function jump(){
+    if (!player.alive) {
+      // restart if dead
+      startGame();
+      return;
+    }
+    if (player.grounded) {
+      player.vy = -player.jumpPower;
+      player.grounded = false;
+      spawnParticles(player.x + player.w/2, player.y + player.h, 8, '#fff');
+    }
+  }
+
+  // Collision helpers
+  function rectsOverlap(a,b){
+    return !(a.x + a.w < b.x || a.x > b.x + b.w || a.y + a.h < b.y || a.y > b.y + b.h);
+  }
+
+  // Game loop
+  function loop(ts) {
+    if (!running) return;
+    const dt = Math.min(0.04, (ts - lastTime)/1000 || 0);
+    lastTime = ts;
+    if (!paused) update(dt);
+    render();
+    if (!paused) requestAnimationFrame(loop);
+  }
+
+  // Update world
+  function update(dt){
+    // progressive difficulty
+    speedMultiplier += dt * 0.01; // very slow ramp
+    const worldSpeed = speed * speedMultiplier;
+
+    // spawn timers
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnTimer = spawnInterval * rand(0.8, 1.3) / Math.max(1, Math.sqrt(speedMultiplier));
+      spawnObstacle();
+      if (Math.random() < 0.6) spawnCoin();
+      if (Math.random() < 0.5) spawnCloud();
+    }
+
+    // update player physics
+    if (!player.grounded) {
+      player.vy += player.gravity * dt;
+      player.y += player.vy * dt;
+    }
+    // ground collision
+    const gY = groundY();
+    if (player.y + player.h >= gY) {
+      player.y = gY - player.h;
+      player.vy = 0;
+      player.grounded = true;
+    } else {
+      player.grounded = false;
+    }
+
+    // update obstacles
+    for (let i=obstacles.length-1;i>=0;i--){
+      const ob = obstacles[i];
+      ob.x -= worldSpeed * dt;
+      // offscreen
+      if (ob.x + ob.w < -50) obstacles.splice(i,1);
+      else {
+        // collision with player
+        const pbox = {
+          x: player.x + (player.ducking?6:0),
+          y: player.y + (player.ducking?player.h*0.4:0),
+          w: player.w - (player.ducking?12:0),
+          h: player.h - (player.ducking?player.h*0.4:0)
+        };
+        const obbox = {x:ob.x,y:ob.y,w:ob.w,h:ob.h};
+        if (rectsOverlap(pbox, obbox) && player.alive) {
+          player.alive = false;
+          spawnParticles(player.x + player.w/2, player.y + player.h/2, 18, '#ff6b6b');
+          endGame();
+        } else if (!ob.passed && ob.x + ob.w < player.x) {
+          ob.passed = true;
+          score += 10;
+        }
+      }
+    }
+
+    // coins
+    for (let i=coins.length-1;i>=0;i--){
+      const c = coins[i];
+      c.x -= worldSpeed * dt;
+      if (c.x + c.r < -20) coins.splice(i,1);
+      else {
+        const cbox = {x:c.x-c.r,y:c.y-c.r,w:c.r*2,h:c.r*2};
+        const pbox = {x:player.x,y:player.y,w:player.w,h:player.h};
+        if (!c.collected && rectsOverlap(cbox, pbox)) {
+          c.collected = true;
+          score += 50;
+          spawnParticles(c.x, c.y, 12, '#ffd166');
+          coins.splice(i,1);
+        }
+      }
+    }
+
+    // clouds
+    for (let i=clouds.length-1;i>=0;i--){
+      const cl = clouds[i];
+      cl.x -= cl.speed * dt;
+      if (cl.x + cl.w < -60) clouds.splice(i,1);
+    }
+
+    // particles
+    for (let i=particles.length-1;i>=0;i--){
+      const p = particles[i];
+      p.age += dt;
+      if (p.age >= p.life) { particles.splice(i,1); continue; }
+      p.vy += 1200 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    // scoring by time
+    score += Math.floor(6 * dt * speedMultiplier);
+
+    // update UI
+    scoreEl.textContent = Math.floor(score);
+
+    // spawn occasional cloud if none
+    if (clouds.length < 2 && Math.random() < 0.01) spawnCloud();
+  }
+
+  // Render
+  function render(){
+    const W = canvasWidth();
+    const H = canvasHeight();
+    // background sky gradient
+    ctx.clearRect(0,0,W,H);
+
+    // draw sky gradient manually for crispness
+    const grad = ctx.createLinearGradient(0,0,0,H);
+    grad.addColorStop(0,'#87ceeb'); grad.addColorStop(0.6,'#7ec8ff'); grad.addColorStop(1,'#bfe9ff');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0,0,W,H);
+
+    // draw parallax clouds (behind)
+    for (const cl of clouds) {
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      roundRect(ctx, cl.x, cl.y, cl.w, cl.h, cl.h*0.5);
+      // light shading
+      ctx.fillStyle = 'rgba(255,255,255,0.02)';
+      ctx.fillRect(cl.x+cl.w*0.15, cl.y+cl.h*0.25, cl.w*0.7, cl.h*0.5);
+    }
+
+    // horizon & mountains (simple parallax)
+    ctx.fillStyle = '#a3d7ff';
+    ctx.beginPath();
+    ctx.moveTo(0,H*0.64);
+    ctx.lineTo(W*0.08,H*0.52);
+    ctx.lineTo(W*0.18,H*0.64);
+    ctx.lineTo(W*0.34,H*0.48);
+    ctx.lineTo(W*0.46,H*0.64);
+    ctx.lineTo(W*0.64,H*0.54);
+    ctx.lineTo(W*0.78,H*0.64);
+    ctx.lineTo(W, H*0.52);
+    ctx.lineTo(W, H);
+    ctx.lineTo(0, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // ground
+    ctx.fillStyle = '#765b3b';
+    ctx.fillRect(0, groundY(), W, H - groundY());
+
+    // draw coins
+    for (const c of coins) {
+      ctx.fillStyle = '#ffd166';
+      circle(ctx, c.x, c.y, c.r);
+      ctx.fillStyle = '#fff2c9';
+      circle(ctx, c.x-2, c.y-2, c.r*0.4);
+    }
+
+    // draw obstacles
+    for (const ob of obstacles) {
+      ctx.fillStyle = ob.color;
+      roundRect(ctx, ob.x, ob.y, ob.w, ob.h, 6);
+      // add a little detail
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      ctx.fillRect(ob.x+6, ob.y+6, Math.max(6, ob.w-12), Math.max(6, ob.h-12));
+    }
+
+    // draw player
+    ctx.save();
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(player.x + player.w/2, groundY()+6, player.w*0.55, 8, 0, 0, Math.PI*2);
+    ctx.fill();
+    // player body
+    const pdx = player.x, pdy = player.y, pw = player.w, ph = player.h;
+    ctx.fillStyle = '#ff6b6b';
+    roundRect(ctx, pdx, pdy, pw, ph, 8);
+    // eye
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(pdx + pw*0.6, pdy + ph*0.28, 8, 8);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(pdx + pw*0.62, pdy + ph*0.3, 3, 3);
+    // duck indicator
+    if (player.ducking) {
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.fillRect(pdx, pdy + ph*0.7, pw, ph*0.3);
+    }
+    ctx.restore();
+
+    // particles
+    for (const p of particles) {
+      const t = 1 - (p.age / p.life);
+      ctx.fillStyle = p.color;
+      circle(ctx, p.x, p.y, Math.max(1, 6 * t));
+    }
+
+    // overlays
+    if (!running) {
+      // main title / instructions
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(W*0.08, H*0.12, W*0.84, H*0.76);
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.font = '36px sans-serif';
+      ctx.fillText('Sky Sprint', W/2, H*0.32);
+      ctx.font = '18px sans-serif';
+      ctx.fillText('Press Space / Click / Tap to start. Avoid obstacles and collect coins!', W/2, H*0.38);
+      drawScorePanel(W/2, H*0.48, score, best);
+    } else if (!player.alive) {
+      // game over
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 36px sans-serif';
+      ctx.fillText('Game Over', W/2, H*0.38);
+      ctx.font = '22px sans-serif';
+      ctx.fillText('Score: ' + Math.floor(score), W/2, H*0.44);
+      ctx.fillText('Best: ' + best, W/2, H*0.485);
+      ctx.font = '16px sans-serif';
+      ctx.fillText('Click or press Space to restart', W/2, H*0.55);
+    }
+
+  }
+
+  function drawScorePanel(x,y, sc, bs) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd166';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('Score: ' + Math.floor(sc), x, y);
+    ctx.fillStyle = '#fff';
+    ctx.font = '16px sans-serif';
+    ctx.fillText('Best: ' + bs, x, y + 32);
+  }
+
+  // helpers for drawing
+  function roundRect(ctx,x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.lineTo(x+w-r,y);
+    ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+    ctx.lineTo(x+w,y+h-r);
+    ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+    ctx.lineTo(x+r,y+h);
+    ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+    ctx.lineTo(x,y+r);
+    ctx.quadraticCurveTo(x,y,x+r,y);
+    ctx.closePath();
+    ctx.fill();
+  }
+  function circle(ctx,x,y,r){
+    ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.closePath(); ctx.fill();
+  }
+
+  // Game control functions
+  function startGame(){
+    // reset state
+    obstacles = [];
+    coins = [];
+    clouds = [];
+    particles = [];
+    speedMultiplier = 1;
+    spawnInterval = 0.9;
+    player.y = groundY() - player.h;
+    player.vy = 0;
+    player.grounded = true;
+    player.ducking = false;
+    player.alive = true;
+    score = 0;
+    running = true;
+    paused = false;
+    pauseBtn.textContent = 'Pause';
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+  }
+
+  function endGame(){
+    running = true; // still run so overlay renders
+    // save best
+    if (Math.floor(score) > best) {
+      best = Math.floor(score);
+      localStorage.setItem('skySprintBest', best);
+      bestEl.textContent = best;
+    }
+  }
+
+  // initial scene show
+  function showIntro() {
+    running = false;
+    render();
+  }
+
+  // kick off
+  showIntro();
+
+  // start on first jump/click
+  function ensureStartOnFirstInteraction(){
+    const handler = (e) => {
+      if (!running) startGame();
+      window.removeEventListener('keydown', handler);
+      window.removeEventListener('mousedown', handler);
+      window.removeEventListener('touchstart', handler);
+    };
+    window.addEventListener('keydown', handler);
+    window.addEventListener('mousedown', handler);
+    window.addEventListener('touchstart', handler, {passive:true});
+  }
+  ensureStartOnFirstInteraction();
+
+  // adaptive spawn tweak
+  setInterval(()=> {
+    // slightly increase difficulty over time by lowering spawn interval
+    spawnInterval = Math.max(0.48, 1.1 - Math.log10(1 + speedMultiplier) * 0.25);
+  }, 1500);
+
+})();
+</script>
+</body>
+</html>
